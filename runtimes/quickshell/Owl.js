@@ -1076,7 +1076,7 @@ var ACTIONS = {
   media: [1, 2], androidApp: [1, 1], copy: [1, 1], notify: [1, 2], volume: [1, 2],
   notification: [1, 3], screen: [0, 0], close: [0, 0], torch: [1, 1], dnd: [1, 1], share: [1, 1], haptic: [0, 1], sound: [1, 1],
   open: [1, 1], ask: [1, 2], appAction: [2, 2], workApps: [1, 1], shortcuts: [1, 1], send: [2, 2],
-  pressKey: [1, 1], typeText: [1, 1], latch: [1, 2], settings: [1, 1], pickImages: [0, 0], speech: [1, 1],
+  pressKey: [1, 1], typeText: [1, 1], latch: [1, 2], settings: [1, 1], pickImages: [0, 0], pickImage: [0, 0], speech: [1, 1],
   web: [1, 1], location: [1, 1], airpods: [1, 2], calendar: [1, 2], calls: [1, 2], paste: [0, 0], sms: [1, 3]
 }
 
@@ -1826,9 +1826,10 @@ function parseWithPattern(s, pattern, z) {
     mo = jan.getUTCMonth(); d = jan.getUTCDate()
   } else if (month !== null && v.hasOwnProperty("d")) {
     // A month and day without a year: this year's, where the day has to exist.
+    clockRead = true
     y = today.y; mo = month; d = v.d
     if (d < 1 || d > daysIn(y, mo)) return null
-  } else { y = today.y; mo = today.M; d = today.d }
+  } else { clockRead = true; y = today.y; mo = today.M; d = today.d }
   if (mo < 0 || mo > 11 || d < 1 || d > 31) return null
   if (d > daysIn(y, mo)) d = daysIn(y, mo)
   var h = 0, mi = 0, sec = 0, nanos = 0
@@ -3692,7 +3693,7 @@ Scene3d.prototype = {
 
 // ---------------------------------------------------------------- compiler
 
-var LEVEL = 30
+var LEVEL = 31
 var MAX_NODES = 500
 var MAX_SCREEN_NODES = 1000
 var MAX_ASSET_BYTES = 2097152
@@ -3744,7 +3745,9 @@ var ENUMS = {
   cap: ["round", "butt", "square"],
   position: ["above", "below"],
   // The one direction onDrag follows (owl 13); without it, any.
-  drag: ["horizontal", "vertical"]
+  drag: ["horizontal", "vertical"],
+  // The screen's own rounded corners (owl 31), square here.
+  radius: ["screen"]
 }
 
 var DRAW = {
@@ -3889,6 +3892,11 @@ var RTL_LEVEL = 27
 ;["Input.font", "android.calls", "calls", "paste", "android.sms", "sms"].forEach(function(k) { SINCE[k] = 29 })
 // owl 30: launcher("lock") locks the screen on the phone; the desktop does nothing with it.
 SINCE["launcher(\"lock\")"] = 30
+// owl 31: a node's outline following the screen's rounded corners, and their radius; photos picked on the phone
+// put into a state. A desktop's screen is square, and there are no phone photos to pick.
+var RADIUS_SCREEN = "radius: screen"
+var PICK_INTO_STATE = "x = pickImages()"
+;["screenRadius", RADIUS_SCREEN, "pickImage", PICK_INTO_STATE].forEach(function(k) { SINCE[k] = 31 })
 // The handlers where reading the clipboard, placing a call, sending a text or deleting calls can come from.
 var PASTE_HANDLERS = ["onTap", "onLongPress"]
 var CALL_HANDLERS = ["onTap", "onLongPress"]
@@ -4086,7 +4094,7 @@ function javaSetOrder(names) {
     .sort(function(a, b) { return a[0] - b[0] || a[1] - b[1] }).map(function(x) { return x[2] })
 }
 var TILE = ["cols", "rows", "tileWidth", "tileHeight", "screenWidth", "screenHeight", "screenInset", "screenTop", "screenLeft", "screenRight",
-  "corners", "gapsIn", "gapsOut", "borderWidth", "tileOpacity", "tileFrost"]
+  "screenRadius", "corners", "gapsIn", "gapsOut", "borderWidth", "tileOpacity", "tileFrost"]
 var WIDGET_PROPS = ["size", "minSize", "page", "order", "padding", "background", "lock", "fps"]
 // A face has no tile's size; it says where it goes and whether the status bar stays over it.
 var FACE_PROPS = ["page", "order", "padding", "background", "statusBar", "edge", "lock", "fps"]
@@ -5149,7 +5157,11 @@ Compiler.prototype = {
     return null
   },
 
-  prop: function(p, scope) { return this.enumOrNull(p.name, p.value, scope) || this.ex(p.value, scope) },
+  prop: function(p, scope) {
+    var word = this.enumOrNull(p.name, p.value, scope)
+    if (word && p.name === "radius") this.since(RADIUS_SCREEN, p.pos)
+    return word || this.ex(p.value, scope)
+  },
 
   handler: function(h, scope, paramsIn) {
     var self = this
@@ -5248,6 +5260,15 @@ Compiler.prototype = {
         this.commands.push("read the clipboard when you tap or long-press")
         return function(env) { env.host.pasteInto(slot) }
       }
+      if (call && (call.name === "pickImage" || call.name === "pickImages")) {
+        var many = call.name === "pickImages"
+        if (call.args.length || call.named.length) this.fail(call.name + " takes no values: " + st.name + " = " + call.name + "()", call.pos)
+        this.since(many ? PICK_INTO_STATE : "pickImage", call.pos)
+        if (this.handlerName !== "onTap")
+          this.fail(call.name + "() opens Android's photo picker over the widget, so it works only in onTap", call.pos)
+        this.commands.push("show photos you pick on Android")
+        return function(env) { env.host.pickImagesInto(slot, many) }
+      }
       var v = this.ex(st.value, scope)
       return function(env) { env.host.write(slot, run(v, env)) }
     }
@@ -5255,6 +5276,7 @@ Compiler.prototype = {
     if (c.name === "post") return this.post(c, scope, null)
     if (c.name === "send") return this.send(c, scope)
     if (c.name === "paste") this.fail("paste() puts the clipboard's text into a state: pasted = paste()", c.pos)
+    if (c.name === "pickImage") this.fail("pickImage() puts the photo picked into a state, once it's picked: photo = pickImage()", c.pos)
     if (c.name === "shortcuts")
       this.fail("shortcuts(...) puts an app's shortcuts into a state, when they've loaded: menuShortcuts = shortcuts(a.key)", c.pos)
     var arity = ACTIONS[c.name]
@@ -5823,6 +5845,7 @@ Compiler.prototype = {
     if (e.args.length && this.isTexts(e.args[0], s) && (this.texts.hasOwnProperty(e.name) || !BUILTINS.hasOwnProperty(e.name)))
       return this.textCall(e, s)
     if (e.name === "paste") this.fail("paste() puts the clipboard's text into a state, in onTap or onLongPress: pasted = paste()", e.pos)
+    if (e.name === "pickImage") this.fail("pickImage() puts the photo picked into a state, in onTap: photo = pickImage()", e.pos)
     if (e.name === "speech")
       this.fail("speech(...) is an action and gives nothing back: tap with onTap: speech(\"toggle\"), and read what's heard from source said = android.speech", e.pos)
     if (ACTIONS.hasOwnProperty(e.name)) this.fail(e.name + "(...) is an action; use it in a handler like onTap", e.pos)
@@ -5920,6 +5943,7 @@ function formatError(src, e) {
 //   shortcutsInto(key, slot) an app's shortcuts, later through setState(slot, list);
 //                     without it, the slot gets an empty list
 //   pasteInto(slot)   the clipboard's text, later through setState(slot, text); without it, nothing
+//   pickImagesInto(slot, many) photos picked, later through setState(slot, photo or list); without it, nothing
 //   report(message)   a runtime error, for the widget's error log
 //   changed()         something a render reads has changed
 //
@@ -5928,6 +5952,10 @@ function formatError(src, e) {
 
 // `secrets` are the secret states kept from before, {name: {hosts, value}}: each comes back only while the
 // file still sends it to the same servers (program.secretHosts).
+// Among the tile's names a let read: the wall clock. parseTime of a time without a date is today's.
+var CLOCK = " clock"
+var clockRead = false
+
 function Instance(program, host, persisted, secrets) {
   var self = this
   this.program = program
@@ -5935,15 +5963,23 @@ function Instance(program, host, persisted, secrets) {
   this.values = []
   this.letCache = []
   this.letTime = []
+  // The slots that are lets, and, per let, the tile's names it read (tileWidth, cols..., and CLOCK for the
+  // wall clock): letTiles. tileSeen is what each of those names was when a let last read it, and looked
+  // false once something changed, so the next let read asks the host for them again.
+  this.letSlots = []
+  this.letTiles = []
+  this.tileSeen = {}
+  this.looked = true
+  this.zoneOffset = new Date().getTimezoneOffset()
   this.sampled = []
   this.time = 0
   this.tracking = []
   this.readsTime = false
   // What the host needs to skip work nobody would see: the globals a render,
   // or a drawing inside reading(), read (`reads`, a set of slots while one
-  // records), what each cached let was made from (`letDeps`), and the globals
-  // that changed since the host last asked (`dirty`). Bookkeeping only: no
-  // value or render depends on it.
+  // records), and the globals that changed since the host last asked (`dirty`).
+  // letDeps is what each cached let was made from: a change to one of those
+  // slots, and to no other, has the let worked out again.
   this.reads = null
   this.renderReads = null
   this.letDeps = []
@@ -5960,6 +5996,7 @@ function Instance(program, host, persisted, secrets) {
   program.globals.forEach(function(g, slot) {
     self.values[slot] = null
     self.letCache[slot] = undefined
+    if (g.type === "let") self.letSlots.push(slot)
     if (g.type === "state") {
       if (g.persist && saved.hasOwnProperty(g.name)) self.values[slot] = fromJson(saved[g.name])
       else if (g.secret && kept.hasOwnProperty(g.name) && kept[g.name]
@@ -6003,8 +6040,12 @@ Instance.prototype = {
         return self.time
       },
       tile: function(name) {
-        var v = self.host.tile(name)
-        return name === "linux" ? v !== false : v === undefined ? null : v
+        var v = self.tileNow(name)
+        if (self.tracking.length) {
+          self.tileSeen[name] = v
+          self.noteTile(name)
+        }
+        return v
       },
       act: function(name, args) { self.host.act(name, args) },
       runInto: function(cmd, slot) { self.host.runInto(cmd, slot) },
@@ -6012,6 +6053,7 @@ Instance.prototype = {
       // A message on a ws(...) source's connection; a host without one drops it.
       send: function(slot, message) { if (self.host.send) self.host.send(slot, message) },
       pasteInto: function(slot) { if (self.host.pasteInto) self.host.pasteInto(slot) },
+      pickImagesInto: function(slot, many) { if (self.host.pickImagesInto) self.host.pickImagesInto(slot, many) },
       shortcutsInto: function(key, slot) {
         if (self.host.shortcutsInto) self.host.shortcutsInto(key, slot)
         else self.setState(slot, [])
@@ -6032,6 +6074,16 @@ Instance.prototype = {
   noteRead: function(slot) {
     if (this.reads) this.reads[slot] = true
     for (var i = 0; i < this.tracking.length; i++) if (this.tracking[i].slots) this.tracking[i].slots[slot] = true
+  },
+
+  tileNow: function(name) {
+    if (name === CLOCK) return null
+    var v = this.host.tile(name)
+    return name === "linux" ? v !== false : v === undefined ? null : v
+  },
+
+  noteTile: function(name) {
+    for (var i = 0; i < this.tracking.length; i++) this.tracking[i].tiles[name] = true
   },
 
   // The globals f() reads, also counted as read by whatever records around it.
@@ -6067,24 +6119,35 @@ Instance.prototype = {
   read: function(slot) {
     var g = this.program.globals[slot]
     if (g.type === "let") {
+      if (!this.looked) this.look()
       var cached = this.letCache[slot]
       if (cached !== undefined) {
         if (this.letTime[slot]) this.markTime()
         var deps = this.letDeps[slot]
-        if (deps) for (var d = 0; d < deps.length; d++) this.noteRead(deps[d])
+        if (this.reads || this.tracking.length) for (var d = 0; d < deps.length; d++) this.noteRead(deps[d])
+        var tiles = this.letTiles[slot]
+        if (this.tracking.length) for (var t = 0; t < tiles.length; t++) this.noteTile(tiles[t])
         return cached
       }
-      var frame = { time: false, slots: {} }
+      var frame = { time: false, slots: {}, tiles: {} }
       this.tracking.push(frame)
       var v
+      var clock = clockRead
+      clockRead = false
       try {
         v = run(g.value, this.env)
+        if (clockRead) {
+          this.tileSeen[CLOCK] = null
+          this.noteTile(CLOCK)
+        }
       } finally {
+        clockRead = clock
         this.tracking.pop()
       }
       this.letCache[slot] = v
       this.letTime[slot] = frame.time
       this.letDeps[slot] = Object.keys(frame.slots).map(Number)
+      this.letTiles[slot] = Object.keys(frame.tiles)
       if (frame.time) this.markTime()
       return v
     }
@@ -6098,15 +6161,47 @@ Instance.prototype = {
     return value === undefined ? null : value
   },
 
+  // Every let, for what isn't tracked: the palette, or the tile's size as it changes.
   invalidate: function() {
     for (var i = 0; i < this.letCache.length; i++) this.letCache[i] = undefined
+  },
+
+  // The lets made from a global that changed. A game's `every frame` writes a state or two, and its tables
+  // and meshes are lets that read neither: worked out again each frame, they were most of it.
+  invalidateSlot: function(slot) {
+    this.looked = false
+    var lets = this.letSlots
+    for (var i = 0; i < lets.length; i++) {
+      var l = lets[i]
+      if (this.letCache[l] !== undefined && this.letDeps[l].indexOf(slot) >= 0) this.letCache[l] = undefined
+    }
+  },
+
+  // The lets made from something no write names -- the tile, the wall clock, the machine's time zone -- which
+  // any change has always brought up to date: asked again once after one, by the first let read.
+  look: function() {
+    this.looked = true
+    var offset = new Date().getTimezoneOffset()
+    if (offset !== this.zoneOffset) {
+      this.zoneOffset = offset
+      return this.invalidate()
+    }
+    for (var name in this.tileSeen) {
+      var v = this.tileNow(name)
+      if (name !== CLOCK && v === this.tileSeen[name]) continue
+      this.tileSeen[name] = v
+      for (var i = 0; i < this.letSlots.length; i++) {
+        var l = this.letSlots[i]
+        if (this.letCache[l] !== undefined && this.letTiles[l].indexOf(name) >= 0) this.letCache[l] = undefined
+      }
+    }
   },
 
   write: function(slot, v) {
     if (equals(this.values[slot], v)) return
     this.dirty[slot] = true
     this.values[slot] = v
-    this.invalidate()
+    this.invalidateSlot(slot)
     this.changed()
   },
 
@@ -6130,8 +6225,11 @@ Instance.prototype = {
       }
     }
     if (!equals(this.values[slot], v)) this.dirty[slot] = true
+    // Equal isn't the same: a map's keys may come in another order.
+    var same = this.values[slot] === v
     this.values[slot] = v
-    this.invalidate()
+    if (same) this.looked = false
+    else this.invalidateSlot(slot)
     this.sample()
     this.changed()
   },
@@ -6146,6 +6244,7 @@ Instance.prototype = {
 
   sample: function() {
     var self = this
+    var taken = []
     this.program.globals.forEach(function(g, slot) {
       if (g.type !== "sampled") return
       var v = self.guard(g.name, function() { return run(g.of, self.env) }, null)
@@ -6153,8 +6252,10 @@ Instance.prototype = {
       samples.push(v)
       if (samples.length > g.keep) samples.splice(0, samples.length - g.keep)
       self.dirty[slot] = true
+      taken.push(slot)
     })
-    this.invalidate()
+    // After them all, so each is taken with the others as they were.
+    for (var i = 0; i < taken.length; i++) this.invalidateSlot(taken[i])
   },
 
   // A frame of an animated widget: `time` moved, so whatever read it is stale.
@@ -6270,6 +6371,16 @@ Instance.prototype = {
     return this.program.triggers.some(function(t) { return t.kind === "frame" })
   },
 
+  // The frames a second it asks for with `fps`, or null for the host's own. For the host to ask after a render and
+  // on each frame, since it may go by `time`; that alone is no reason to render, so readsTime stays as it was.
+  frameRate: function() {
+    if (!this.program.fps) return null
+    var was = this.readsTime
+    var fps = num(this.evalSafe(this.program.fps, this.env))
+    this.readsTime = was
+    return fps
+  },
+
   stepFrame: function(dt) {
     var self = this
     var d = Math.max(0, Math.min(dt, MAX_FRAME_DT))
@@ -6313,6 +6424,8 @@ Instance.prototype = {
     if (screen) result.title = this.program.screenTitle ? text(this.evalSafe(this.program.screenTitle, this.env)) : this.program.name
     // Last: the background and title above can be what reads `time`.
     result.readsTime = this.readsTime
+    // Among the render's reads, so a change to what `fps` goes by renders, and the host asks for it again.
+    this.frameRate()
     // The screen's reads count with the tile's: either on show is reason to draw again.
     if (screen && this.renderReads) for (var k in this.renderReads) this.reads[k] = true
     this.renderReads = this.reads

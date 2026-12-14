@@ -33,9 +33,25 @@ Canvas {
   // then does the frame clock repaint this canvas: a gradient beside an
   // animation was rasterised again every frame, for a picture that never moved.
   property bool drawsTime: true
-  onDrawsTimeChanged: if (root.widget) root.widget.timeCanvases += root.drawsTime ? 1 : -1
-  Component.onCompleted: if (root.widget && root.drawsTime) root.widget.timeCanvases += 1
-  Component.onDestruction: if (root.widget && root.drawsTime) root.widget.timeCanvases -= 1
+  onDrawsTimeChanged: root.countIn()
+  onWidgetChanged: root.countIn()
+  Component.onCompleted: root.countIn()
+  Component.onDestruction: { root.gone = true; root.countIn() }
+
+  // The widget this canvas is counted in by timeCanvases, or null. Kept, not
+  // worked out from what changed: the first drawing can come before
+  // onCompleted, and taking out a canvas that was never put in left the
+  // widget's count short, its clock stopped with a canvas still reading `time`.
+  property var countedIn: null
+  property bool gone: false
+  function countIn(): void {
+    var now = root.drawsTime && !root.gone ? root.widget : null
+    var was = root.countedIn
+    if (now === was) return
+    root.countedIn = now
+    if (was) was.timeCanvases -= 1
+    if (now) now.timeCanvases += 1
+  }
 
   readonly property var deps: [root.node, root.width, root.height,
     root.widget ? root.widget.renders : 0,
@@ -85,15 +101,26 @@ Canvas {
 
   // Images a drawing call names load asynchronously; the frame that asked
   // for one skips it and the next frame, after onImageLoaded, has it.
+  // Asked once per painting: an asset's URL is the whole picture as text, and a
+  // scene asks for its image again for every triangle it covers.
+  property var imagesAsked: new Map()
   readonly property var images: ({
     get: function(src) {
-      var url = root.widget ? root.widget.localUrl(src) : ""
-      if (!url) return null
-      if (root.isImageLoaded(url)) return url
-      if (!root.isImageLoading(url) && !root.isImageError(url)) root.loadImage(url)
-      return null
+      var got = root.imagesAsked.get(src)
+      if (got === undefined) {
+        got = root.image(src)
+        root.imagesAsked.set(src, got)
+      }
+      return got
     }
   })
+  function image(src) {
+    var url = root.widget ? root.widget.localUrl(src) : ""
+    if (!url) return null
+    if (root.isImageLoaded(url)) return url
+    if (!root.isImageLoading(url) && !root.isImageError(url)) root.loadImage(url)
+    return null
+  }
   onImageLoaded: root.requestPaint()
 
   onPaint: {
@@ -101,6 +128,7 @@ Canvas {
     ctx.reset()
     if (!root.ops || width <= 0 || height <= 0) return
     ctx.scale(root.dp, root.dp)
+    root.imagesAsked.clear()
     L.paint(ctx, root.ops, {
       foreground: root.widget ? root.widget.ink("foreground") : "white",
       font: function(name) { return root.widget ? root.widget.fontFamily(name) : "sans-serif" }
